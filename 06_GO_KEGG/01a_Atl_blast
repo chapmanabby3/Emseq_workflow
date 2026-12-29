@@ -1,0 +1,264 @@
+###############################################################################
+# Ensembl Atlantic cod (gadMor3.0) BLASTP for ALL DMR-associated proteins
+# Adds ens_cod_* columns (ENSGMOG IDs for g:Profiler) to the final DMR table.
+# Existing columns, including blast_atl_*, are left untouched.
+# This was successful. Switched to 50% query coverage for better results. #
+###############################################################################
+
+library(data.table)
+library(tidyverse)
+
+###############################################################################
+# 1. SETTINGS
+###############################################################################
+setwd("<PATH TO WORKING DIRECTORY>")
+
+# --- Which dataset is this run? Change these for the next tissue/sex ---
+tissue <- "gonad"
+sex <- "female"
+comp_names <- c("high_vs_control", "low_vs_control", "high_vs_low")
+
+# Where your existing input tables live (read in place, no copying needed)
+input_root <- "<PATH TO INPUT ROOT>"
+
+# Results go to gk_blasta/gonad/female/<comparison>/
+output_root <- file.path(getwd(), tissue, sex)
+
+comparisons <- tibble(comparison = comp_names) %>%
+  mutate(
+    input_file = file.path(
+      input_root, comparison,
+      sprintf("DMRs_with_gene_symbols_%s_pfg_with_atlantic_cod_with_rfam.csv",
+              comparison)
+    ),
+    output_file = file.path(
+      output_root, comparison,
+      sprintf("DMRs_final_with_ensembl_cod_%s_%s_%s.csv",
+              tissue, sex, comparison)
+    )
+  )
+
+print(comparisons)
+
+polar_cod_proteins_faa <- "<PATH TO POLAR COD PROTEIN FASTA>"
+
+ens_dir <- "ens_gadmor_blastp"
+n_threads <- 16
+
+# Ensembl gadMor3.0 protein FASTA. Pin a release and match it to the Ensembl
+# version g:Profiler currently uses.
+ens_fasta_url <- "https://ftp.ensembl.org/pub/release-114/fasta/gadus_morhua/pep/Gadus_morhua.gadMor3.0.pep.all.fa.gz"
+
+
+min_pident <- 40
+min_qcov <- 50
+max_evalue <- 1e-10
+ambiguity_ratio <- 0.9   # 2nd-best different gene within 90% of best bitscore
+
+###############################################################################
+# 2. DOWNLOAD + DATABASE
+###############################################################################
+dir.create(ens_dir, showWarnings = FALSE)
+ens_fasta <- file.path(ens_dir, "ensembl_gadMor3_pep.fa")
+ens_db <- file.path(ens_dir, "ensembl_gadMor3_db")
+
+if (!file.exists(ens_fasta)) {
+  gz <- paste0(ens_fasta, ".gz")
+  download.file(ens_fasta_url, gz, mode = "wb")
+  R.utils::gunzip(gz, destname = ens_fasta, remove = TRUE)
+}
+
+if (!file.exists(paste0(ens_db, ".pin"))) {
+  system2("makeblastdb", c("-in", ens_fasta, "-dbtype", "prot",
+                           "-parse_seqids", "-out", ens_db))
+}
+
+###############################################################################
+# 3. LOOKUP FROM ENSEMBL FASTA HEADERS
+###############################################################################
+ens_headers <- grep("^>", readLines(ens_fasta), value = TRUE)
+
+ens_lookup <- tibble(header = ens_headers) %>%
+  mutate(
+    ens_protein = str_match(header, "^>(\\S+)")[, 2],
+    ens_gene_full = str_match(header, "gene:(\\S+)")[, 2],
+    ens_gene_symbol = str_match(header, "gene_symbol:(\\S+)")[, 2],
+    ens_description = str_match(header, "description:(.*)$")[, 2] %>%
+      str_remove("\\s*\\[Source:.*$"),
+    ens_biotype = str_match(header, "gene_biotype:(\\S+)")[, 2],
+    ens_gene_id = str_remove(ens_gene_full, "\\.\\d+$")
+  ) %>%
+  select(-header)
+
+message("Ensembl proteins in lookup: ", nrow(ens_lookup),
+        " | genes: ", n_distinct(ens_lookup$ens_gene_id))
+
+###############################################################################
+# 4. FUNCTIONS
+###############################################################################
+extract_proteins <- function(fasta_file, protein_ids, output_fasta) {
+  lines <- readLines(fasta_file)
+  idx <- grep("^>", lines)
+  ids <- sub("^>(\\S+).*", "\\1", lines[idx])
+  keep <- which(ids %in% protein_ids)
+  if (length(keep) == 0) stop("No protein_id values found in polar cod FASTA.")
+  grp <- findInterval(seq_along(lines), idx)
+  writeLines(lines[grp %in% keep], output_fasta)
+  message("Extracted ", length(keep), " of ", length(protein_ids),
+          " requested proteins")
+  invisible(setdiff(protein_ids, ids))
+}
+
+run_blastp <- function(query_fasta, output_tsv) {
+  outfmt <- "6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen qcovs"
+  cmd <- paste("blastp",
+               "-query", shQuote(query_fasta),
+               "-db", shQuote(ens_db),
+               "-out", shQuote(output_tsv),
+               "-outfmt", shQuote(outfmt),
+               "-evalue 1e-5 -max_target_seqs 10 -max_hsps 1",
+               "-num_threads", n_threads)
+  status <- system(cmd)
+  if (status != 0) stop("blastp failed with status ", status)
+}
+
+summarise_hits <- function(blast_file) {
+  cols <- c("protein_id", "sseqid", "pident", "length", "mismatch", "gapopen",
+            "qstart", "qend", "sstart", "send", "evalue", "bitscore",
+            "qlen", "slen", "qcovs")
+
+  if (!file.exists(blast_file) || file.info(blast_file)$size == 0) {
+    return(tibble())
+  }
+
+  hits <- read_tsv(blast_file, col_names = cols, show_col_types = FALSE) %>%
+    mutate(ens_protein = str_extract(sseqid, "ENSGMOP\\d+(\\.\\d+)?")) %>%
+    left_join(ens_lookup, by = "ens_protein")
+
+  best <- hits %>%
+    group_by(protein_id) %>%
+    arrange(desc(bitscore), evalue, .by_group = TRUE) %>%
+    slice(1) %>%
+    ungroup()
+
+  second <- hits %>%
+    group_by(protein_id) %>%
+    arrange(desc(bitscore), .by_group = TRUE) %>%
+    filter(ens_gene_id != first(ens_gene_id)) %>%
+    slice(1) %>%
+    ungroup() %>%
+    select(protein_id, second_bitscore = bitscore)
+
+  best %>%
+    left_join(second, by = "protein_id") %>%
+    transmute(
+      protein_id,
+      ens_cod_protein_id = ens_protein,
+      ens_cod_gene_id = ens_gene_id,
+      ens_cod_gene_symbol = ens_gene_symbol,
+      ens_cod_description = ens_description,
+      ens_cod_biotype = ens_biotype,
+      ens_cod_pident = pident,
+      ens_cod_query_coverage = qcovs,
+      ens_cod_evalue = evalue,
+      ens_cod_bitscore = bitscore,
+      ens_cod_ambiguous = !is.na(second_bitscore) &
+        second_bitscore >= ambiguity_ratio * bitscore,
+      ens_cod_quality = if_else(
+        pident >= min_pident & qcovs >= min_qcov & evalue <= max_evalue,
+        "usable_ensembl_cod_hit", "weak_ensembl_cod_hit")
+    )
+}
+
+###############################################################################
+# 5. PROCESS ALL COMPARISONS (one shared BLAST)
+###############################################################################
+missing_inputs <- comparisons$input_file[!file.exists(comparisons$input_file)]
+if (length(missing_inputs) > 0) {
+  stop("Missing input files:\n", paste(missing_inputs, collapse = "\n"))
+}
+
+for (d in dirname(comparisons$output_file)) {
+  dir.create(d, recursive = TRUE, showWarnings = FALSE)
+}
+
+tables <- map(comparisons$input_file, function(f) {
+  fread(f, na.strings = c("", "NA", "NaN")) %>%
+    as_tibble() %>%
+    select(-starts_with("ens_cod_")) %>%
+    mutate(protein_id = as.character(protein_id))
+})
+names(tables) <- comparisons$comparison
+
+all_proteins <- tables %>%
+  map(~ .x$protein_id) %>%
+  unlist() %>%
+  unique()
+all_proteins <- all_proteins[!is.na(all_proteins) & all_proteins != ""]
+message("Distinct proteins across all comparisons: ", length(all_proteins))
+
+run_tag <- paste(tissue, sex, sep = "_")
+query_fasta <- file.path(ens_dir, paste0(run_tag, "_all_comparisons_query.faa"))
+blast_tsv <- file.path(ens_dir, paste0(run_tag, "_all_comparisons_vs_ensembl.tsv"))
+
+# BLAST is cached: delete blast_tsv to force a rerun
+if (!file.exists(blast_tsv)) {
+  missing_ids <- extract_proteins(polar_cod_proteins_faa, all_proteins, query_fasta)
+  if (length(missing_ids) > 0) warning(length(missing_ids), " protein_id not in FASTA")
+  run_blastp(query_fasta, blast_tsv)
+}
+res <- summarise_hits(blast_tsv)
+
+all_summaries <- list()
+
+for (i in seq_len(nrow(comparisons))) {
+  comp <- comparisons$comparison[i]
+  output_file <- comparisons$output_file[i]
+  message("\n=== ", tissue, " ", sex, " ", comp, " ===")
+
+  dmr_out <- tables[[comp]] %>%
+    left_join(res, by = "protein_id") %>%
+    mutate(
+      ens_cod_quality = replace_na(ens_cod_quality, "no_ensembl_cod_hit"),
+      ens_cod_ambiguous = replace_na(ens_cod_ambiguous, FALSE),
+      ens_cod_usable_id = if_else(
+        ens_cod_quality == "usable_ensembl_cod_hit",
+        ens_cod_gene_id, NA_character_)
+    )
+  fwrite(dmr_out, output_file)
+
+  gene_level <- dmr_out %>%
+    group_by(geneId) %>%
+    arrange(desc(!is.na(ens_cod_usable_id)), desc(ens_cod_bitscore),
+            .by_group = TRUE) %>%
+    slice(1) %>%
+    ungroup()
+
+  tier_col <- if ("final_annotation_tier" %in% names(gene_level))
+    "final_annotation_tier" else NULL
+
+  summary_tbl <- gene_level %>%
+    group_by(across(all_of(tier_col))) %>%
+    summarise(
+      genes = n(),
+      genes_with_usable_ensembl_id = sum(!is.na(ens_cod_usable_id)),
+      genes_ambiguous = sum(ens_cod_ambiguous & !is.na(ens_cod_usable_id)),
+      pct_mapped = round(100 * genes_with_usable_ensembl_id / genes, 1),
+      .groups = "drop"
+    ) %>%
+    mutate(tissue = tissue, sex = sex, comparison = comp, .before = 1)
+  all_summaries[[comp]] <- summary_tbl
+  print(summary_tbl)
+
+  fwrite(summary_tbl, sub("\\.csv$", "_mapping_summary.csv", output_file))
+
+  gene_level %>%
+    filter(!is.na(ens_cod_usable_id)) %>%
+    select(any_of(c("geneId", "final_gene_label", "final_annotation_tier")),
+           starts_with("ens_cod_")) %>%
+    fwrite(sub("\\.csv$", "_gene_level_for_gprofiler.csv", output_file))
+}
+
+fwrite(bind_rows(all_summaries),
+       file.path(output_root, paste0(run_tag, "_ensembl_mapping_summary_all.csv")))
+message("\nAll comparisons processed.")
